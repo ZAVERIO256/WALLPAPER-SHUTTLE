@@ -24,6 +24,8 @@ import org.json.JSONArray
 class ShuffleLiveWallpaperService : WallpaperService() {
     override fun onCreateEngine(): Engine = RotationEngine()
 
+    private data class LoadedImage(val bitmap: Bitmap?, val uri: Uri?, val failures: Int, val consumed: Int, val status: String? = null)
+
     inner class RotationEngine : Engine() {
         private val handler = Handler(Looper.getMainLooper())
         private val paint = Paint(Paint.ANTI_ALIAS_FLAG or Paint.FILTER_BITMAP_FLAG)
@@ -291,7 +293,6 @@ class ShuffleLiveWallpaperService : WallpaperService() {
             return bag.drop(cursor).map(Uri::parse)
         }
 
-        private data class LoadedImage(val bitmap: Bitmap?, val uri: Uri?, val failures: Int, val consumed: Int, val status: String? = null)
         private val imageLoader = java.util.concurrent.Executors.newSingleThreadExecutor { task ->
             Thread(task, "WallpaperShuttle-ImageLoader").apply { isDaemon = true }
         }
