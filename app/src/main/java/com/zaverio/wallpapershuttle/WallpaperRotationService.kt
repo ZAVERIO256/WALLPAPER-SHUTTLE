@@ -604,6 +604,12 @@ class WallpaperRotationService : Service() {
                 .commit()
 
             "Wallpaper changed successfully (ID $wallpaperId)"
+        } catch (error: OutOfMemoryError) {
+            // Release the cached catalogue when the process is under memory pressure.
+            cachedImages = emptyList()
+            cachedFolderUri = null
+            lastImageScanAt = 0L
+            "Wallpaper change skipped because the phone is low on memory. Previous wallpaper was kept."
         } catch (error: Exception) {
             "Rotation issue: ${error.message ?: "unknown error"}"
         }
