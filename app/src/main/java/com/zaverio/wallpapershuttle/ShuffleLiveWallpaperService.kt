@@ -35,6 +35,8 @@ class ShuffleLiveWallpaperService : WallpaperService() {
         private var cachedFolderUri: String? = null
         private var lastImageScanAt = 0L
         private var imageLoadInProgress = false
+        private var pendingManualUri: Uri? = null
+        private var hasPendingManualRequest = false
         private var lastAutomaticImageRequestAt = 0L
         private var lastUri: Uri? = null
         private var surfaceWidth = 0
@@ -126,12 +128,13 @@ class ShuffleLiveWallpaperService : WallpaperService() {
         private fun scheduleNextRotation() {
             handler.removeCallbacks(rotateTask)
             if (!destroyed && surfaceReady && isVisible && rotationEnabled()) {
-                val nextAt = System.currentTimeMillis() + intervalMillis()
+                val delayMillis = intervalMillis()
+                val nextAt = System.currentTimeMillis() + delayMillis
                 preferences().edit()
                     .putLong("next_rotation_time", nextAt)
                     .putString("last_rotation_status", "Live wallpaper is active")
                     .apply()
-                handler.postDelayed(rotateTask, intervalMillis())
+                handler.postDelayed(rotateTask, delayMillis)
             }
         }
 
@@ -189,6 +192,8 @@ class ShuffleLiveWallpaperService : WallpaperService() {
         override fun onDestroy() {
             destroyed = true
             surfaceReady = false
+            pendingManualUri = null
+            hasPendingManualRequest = false
             handler.removeCallbacksAndMessages(null)
             bitmap?.recycle()
             previousBitmap?.recycle()
@@ -285,7 +290,14 @@ class ShuffleLiveWallpaperService : WallpaperService() {
         }
 
         private fun showNextImage(requestedUri: Uri? = null) {
-            if (destroyed || imageLoadInProgress) return
+            if (destroyed) return
+            if (imageLoadInProgress) {
+                if (requestedUri != null) {
+                    pendingManualUri = requestedUri
+                    hasPendingManualRequest = true
+                }
+                return
+            }
             val requestAt = SystemClock.elapsedRealtime()
             // Android can deliver visibility and surface callbacks back-to-back.
             // Ignore the duplicate automatic request after a frame is already available.
@@ -300,6 +312,12 @@ class ShuffleLiveWallpaperService : WallpaperService() {
                 setStatus("Wallpaper change failed safely: ${error.message ?: "image unavailable"}")
             } finally {
                 imageLoadInProgress = false
+                if (!destroyed && hasPendingManualRequest) {
+                    val pending = pendingManualUri
+                    pendingManualUri = null
+                    hasPendingManualRequest = false
+                    handler.post { if (!destroyed) showNextImage(pending) }
+                }
             }
         }
 
