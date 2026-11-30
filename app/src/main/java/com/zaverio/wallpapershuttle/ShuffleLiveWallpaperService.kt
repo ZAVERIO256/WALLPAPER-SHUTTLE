@@ -369,7 +369,14 @@ class ShuffleLiveWallpaperService : WallpaperService() {
             var failedAttempts = 0
             var consumedBagEntries = 0
             for (candidate in attemptCandidates) {
-                val attempt = try { decodeForWallpaper(candidate) } catch (_: Exception) { null }
+                val attempt = try {
+                    decodeForWallpaper(candidate)
+                } catch (memoryError: OutOfMemoryError) {
+                    setStatus("Low memory while loading wallpaper. Keeping the previous image")
+                    break
+                } catch (_: Exception) {
+                    null
+                }
                 val bagIndex = bagCandidates.indexOf(candidate)
                 if (bagIndex >= 0 && (requestedUri == null || requestedInBag != null)) {
                     // Consume the complete prefix through the selected entry.
@@ -471,8 +478,8 @@ class ShuffleLiveWallpaperService : WallpaperService() {
 
         private fun decodeForWallpaper(uri: Uri): Bitmap? {
             val mode = preferences().getString("display_mode", "crop") ?: "crop"
-            val maxPixels = 4_000_000L
-            val maxDimension = 2400
+            val maxPixels = 2_500_000L
+            val maxDimension = 2048
             val decoded = if (android.os.Build.VERSION.SDK_INT >= 28) {
                 val source = ImageDecoder.createSource(contentResolver, uri)
                 ImageDecoder.decodeBitmap(source) { decoder, info, _ ->
