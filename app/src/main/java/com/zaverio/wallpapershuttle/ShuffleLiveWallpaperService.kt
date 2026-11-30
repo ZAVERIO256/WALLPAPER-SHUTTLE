@@ -17,14 +17,14 @@ import androidx.documentfile.provider.DocumentFile
 import java.util.concurrent.TimeUnit
 import org.json.JSONArray
 
+private data class LoadedImage(val bitmap: Bitmap?, val uri: Uri?, val failures: Int, val consumed: Int, val status: String? = null)
+
 /**
  * System-managed live wallpaper renderer. Android owns this service while it
  * is selected as the active wallpaper, independently of MainActivity.
  */
 class ShuffleLiveWallpaperService : WallpaperService() {
     override fun onCreateEngine(): Engine = RotationEngine()
-
-    private data class LoadedImage(val bitmap: Bitmap?, val uri: Uri?, val failures: Int, val consumed: Int, val status: String? = null)
 
     inner class RotationEngine : Engine() {
         private val handler = Handler(Looper.getMainLooper())
