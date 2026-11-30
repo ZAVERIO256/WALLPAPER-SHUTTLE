@@ -192,6 +192,8 @@ class ShuffleLiveWallpaperService : WallpaperService() {
         override fun onDestroy() {
             destroyed = true
             surfaceReady = false
+            loadGeneration++
+            imageLoader.shutdownNow()
             pendingManualUri = null
             hasPendingManualRequest = false
             handler.removeCallbacksAndMessages(null)
@@ -289,201 +291,114 @@ class ShuffleLiveWallpaperService : WallpaperService() {
             return bag.drop(cursor).map(Uri::parse)
         }
 
+        private data class LoadedImage(val bitmap: Bitmap?, val uri: Uri?, val failures: Int, val consumed: Int, val status: String? = null)
+        private val imageLoader = java.util.concurrent.Executors.newSingleThreadExecutor { task ->
+            Thread(task, "WallpaperShuttle-ImageLoader").apply { isDaemon = true }
+        }
+        private var loadGeneration = 0
+
         private fun showNextImage(requestedUri: Uri? = null) {
             if (destroyed) return
             if (imageLoadInProgress) {
-                if (requestedUri != null) {
-                    pendingManualUri = requestedUri
-                    hasPendingManualRequest = true
-                }
+                if (requestedUri != null) { pendingManualUri = requestedUri; hasPendingManualRequest = true }
                 return
             }
-            val requestAt = SystemClock.elapsedRealtime()
-            // Android can deliver visibility and surface callbacks back-to-back.
-            // Ignore the duplicate automatic request after a frame is already available.
-            if (requestedUri == null && bitmap != null && requestAt - lastAutomaticImageRequestAt < 1500L) return
-            if (requestedUri == null) lastAutomaticImageRequestAt = requestAt
+            val now = SystemClock.elapsedRealtime()
+            if (requestedUri == null && bitmap != null && now - lastAutomaticImageRequestAt < 1500L) return
+            if (requestedUri == null) lastAutomaticImageRequestAt = now
             imageLoadInProgress = true
+            val generation = loadGeneration
+            val width = surfaceWidth.coerceAtLeast(1)
+            val height = surfaceHeight.coerceAtLeast(1)
             try {
-                showNextImageInternal(requestedUri)
-            } catch (error: OutOfMemoryError) {
-                setStatus("Not enough memory to load this wallpaper. The previous image was kept")
-            } catch (error: Exception) {
-                setStatus("Wallpaper change failed safely: ${error.message ?: "image unavailable"}")
-            } finally {
-                imageLoadInProgress = false
-                if (!destroyed && hasPendingManualRequest) {
-                    val pending = pendingManualUri
-                    pendingManualUri = null
-                    hasPendingManualRequest = false
-                    handler.post { if (!destroyed) showNextImage(pending) }
+                imageLoader.execute {
+                    val loaded = try { loadImageOffMainThread(requestedUri, width, height) }
+                    catch (_: OutOfMemoryError) { LoadedImage(null, null, 0, 0, "Low memory. Previous wallpaper retained") }
+                    catch (e: Exception) { LoadedImage(null, null, 0, 0, "Wallpaper load failed: ${e.message ?: "image unavailable"}") }
+                    handler.post {
+                        if (destroyed || generation != loadGeneration) { loaded.bitmap?.takeUnless { it.isRecycled }?.recycle(); return@post }
+                        imageLoadInProgress = false
+                        applyLoadedImage(loaded)
+                        if (hasPendingManualRequest && !destroyed) {
+                            val pending = pendingManualUri
+                            pendingManualUri = null
+                            hasPendingManualRequest = false
+                            showNextImage(pending)
+                        }
+                    }
                 }
+            } catch (_: java.util.concurrent.RejectedExecutionException) {
+                imageLoadInProgress = false
+                setStatus("Wallpaper loader is unavailable")
             }
         }
 
-        private fun showNextImageInternal(requestedUri: Uri? = null) {
-            if (!rotationEnabled()) {
-                setStatus("Rotation is paused")
-                return
-            }
-
+        private fun loadImageOffMainThread(requestedUri: Uri?, width: Int, height: Int): LoadedImage {
+            if (!rotationEnabled()) return LoadedImage(null, null, 0, 0, "Rotation is paused")
             val prefs = preferences()
-            val folderString = prefs.getString("folder_uri", null)
-            if (folderString.isNullOrBlank()) {
-                setStatus("Choose a wallpaper folder in the app")
-                return
-            }
-
-            val root = try {
-                DocumentFile.fromTreeUri(this@ShuffleLiveWallpaperService, Uri.parse(folderString))
-            } catch (_: Exception) {
-                null
-            }
-            if (root == null || !root.canRead()) {
-                setStatus("Folder access is unavailable. Re-select the folder in the app")
-                return
-            }
-
-            // Cache the folder catalogue for five minutes. Visibility and surface
-            // callbacks can happen close together; rescanning the whole SAF tree
-            // for every image change can stall the wallpaper engine on large folders.
-            val now = SystemClock.elapsedRealtime()
-            if (cachedFolderUri != folderString || now - lastImageScanAt >= TimeUnit.MINUTES.toMillis(5)) {
+            val folder = prefs.getString("folder_uri", null) ?: return LoadedImage(null, null, 0, 0, "Choose a wallpaper folder in the app")
+            val root = try { DocumentFile.fromTreeUri(this@ShuffleLiveWallpaperService, Uri.parse(folder)) } catch (_: Exception) { null }
+            if (root == null || !root.canRead()) return LoadedImage(null, null, 0, 0, "Folder access unavailable. Re-select the folder in the app")
+            val scanTime = SystemClock.elapsedRealtime()
+            if (cachedFolderUri != folder || scanTime - lastImageScanAt >= TimeUnit.MINUTES.toMillis(5)) {
                 imageUris = findImages(root)
-                cachedFolderUri = folderString
-                lastImageScanAt = now
+                cachedFolderUri = folder
+                lastImageScanAt = scanTime
             }
             val excluded = prefs.getStringSet("excluded_uris", emptySet())?.toSet() ?: emptySet()
             val favourites = prefs.getStringSet("favourite_images", emptySet())?.toSet() ?: emptySet()
             val favouritesOnly = prefs.getBoolean("favourites_only_rotation", false)
-            val eligible = imageUris.filterNot { it.toString() in excluded }
-                .filter { !favouritesOnly || it.toString() in favourites }
-            if (eligible.isEmpty()) {
-                val message = when {
-                    imageUris.isEmpty() -> "No supported images found in the selected folder"
-                    favouritesOnly && favourites.isEmpty() -> "Favourite-only rotation is enabled, but no images are favourited"
-                    favouritesOnly -> "No eligible favourites found. Favourite an image or turn off Favourite-only rotation"
-                    else -> "All images are excluded"
-                }
-                setStatus(message)
+            val eligible = imageUris.filterNot { it.toString() in excluded }.filter { !favouritesOnly || it.toString() in favourites }
+            if (eligible.isEmpty()) return LoadedImage(null, null, 0, 0, if (imageUris.isEmpty()) "No supported images found" else "No eligible images found")
+            val mode = prefs.getString("display_mode", "crop") ?: "crop"
+            val bag = shuffleBagCandidates(eligible)
+            val requestedInBag = requestedUri?.takeIf { it in bag }
+            val candidates = when { requestedInBag != null -> listOf(requestedInBag) + bag.filter { it != requestedInBag }; requestedUri != null && requestedUri in eligible -> listOf(requestedUri) + bag; else -> bag }
+            var failed = 0
+            var consumed = 0
+            for (candidate in candidates) {
+                val image = try { decodeForWallpaper(candidate, width, height, mode) } catch (_: Exception) { null }
+                val index = bag.indexOf(candidate)
+                if (index >= 0 && (requestedUri == null || requestedInBag != null)) consumed = maxOf(consumed, index + 1)
+                if (image != null) return LoadedImage(image, candidate, failed, consumed)
+                failed++
+            }
+            val last = prefs.getString("last_image_uri", null)?.let { runCatching { Uri.parse(it) }.getOrNull() }
+            if (last != null) {
+                val recovery = try { decodeForWallpaper(last, width, height, mode) } catch (_: Exception) { null }
+                if (recovery != null) return LoadedImage(recovery, last, failed, 0, "Previous wallpaper restored")
+            }
+            return LoadedImage(null, null, failed, 0, "No readable images found. Previous wallpaper retained")
+        }
+
+        private fun applyLoadedImage(loaded: LoadedImage) {
+            val image = loaded.bitmap
+            val uri = loaded.uri
+            if (image == null || uri == null) {
+                setStatus(loaded.status ?: "No readable image found")
+                if (isVisible && rotationEnabled() && imageUris.isNotEmpty()) handler.postDelayed({ if (!destroyed && isVisible) showNextImage() }, 1800L)
                 return
             }
-
-            if (lastUri == null) {
-                lastUri = prefs.getString("last_image_uri", null)?.let(Uri::parse)
-            }
-            val bagCandidates = shuffleBagCandidates(eligible)
-            // If a manual selection is still waiting in this cycle, move it to
-            // the front and consume every bag entry up to it. This prevents it
-            // from appearing a second time during the same random cycle.
-            val requestedInBag = requestedUri?.takeIf { it in bagCandidates }
-            val attemptCandidates = when {
-                requestedInBag != null -> listOf(requestedInBag) + bagCandidates.filter { it != requestedInBag }
-                requestedUri != null && requestedUri in eligible -> listOf(requestedUri) + bagCandidates
-                else -> bagCandidates
-            }
-            var chosen: Uri? = null
-            var decoded: Bitmap? = null
-            var failedAttempts = 0
-            var consumedBagEntries = 0
-            for (candidate in attemptCandidates) {
-                val attempt = try {
-                    decodeForWallpaper(candidate)
-                } catch (memoryError: OutOfMemoryError) {
-                    setStatus("Low memory while loading wallpaper. Keeping the previous image")
-                    break
-                } catch (_: Exception) {
-                    null
-                }
-                val bagIndex = bagCandidates.indexOf(candidate)
-                if (bagIndex >= 0 && (requestedUri == null || requestedInBag != null)) {
-                    // Consume the complete prefix through the selected entry.
-                    // Manual requests can be later in the bag; advancing by one
-                    // would leave already-passed entries available for repeats.
-                    consumedBagEntries = maxOf(consumedBagEntries, bagIndex + 1)
-                }
-                if (attempt != null) {
-                    chosen = candidate
-                    decoded = attempt
-                    break
-                }
-                failedAttempts++
-                // Keep the original file. Skip only this attempt; never delete user photos.
-            }
-            if (consumedBagEntries > 0) {
-                prefs.edit().putInt(
-                    "shuffle_bag_cursor",
-                    prefs.getInt("shuffle_bag_cursor", 0) + consumedBagEntries
-                ).apply()
-            }
-
-            var newBitmap = decoded
-            var selectedUri = chosen
-
-            // If every newly selected file fails, recover the last known-good
-            // wallpaper URI. Android may recreate this engine after memory
-            // pressure or while the device is waking; do not leave a blank
-            // surface just because the next random file is temporarily unreadable.
-            if (newBitmap == null || selectedUri == null) {
-                val lastKnownUri = prefs.getString("last_image_uri", null)
-                    ?.let { runCatching { Uri.parse(it) }.getOrNull() }
-                if (lastKnownUri != null) {
-                    val recovered = runCatching { decodeForWallpaper(lastKnownUri) }.getOrNull()
-                    if (recovered != null) {
-                        newBitmap = recovered
-                        selectedUri = lastKnownUri
-                    }
-                }
-            }
-
-            if (newBitmap == null || selectedUri == null) {
-                prefs.edit()
-                        .putString(
-                        "last_rotation_status",
-                        if (bitmap != null) "Unreadable images skipped for this pass. Keeping the previous wallpaper"
-                        else "No readable images found. Check the folder or image format"
-                    )
-                    .apply()
-                // Do not stop the engine or publish a black frame. If more
-                // files remain, retry shortly; otherwise the normal timer
-                // continues to run and will discover newly added images.
-                if (isVisible && rotationEnabled() && imageUris.isNotEmpty()) {
-                    handler.postDelayed({ if (isVisible && rotationEnabled()) showNextImage() }, 1800L)
-                }
-                return
-            }
-
-            // If the engine has no in-memory frame yet, show the recovered
-            // image immediately rather than starting a transition from black.
+            val prefs = preferences()
+            if (loaded.consumed > 0) prefs.edit().putInt("shuffle_bag_cursor", prefs.getInt("shuffle_bag_cursor", 0) + loaded.consumed).apply()
             if (bitmap == null) {
-                bitmap = newBitmap
-                lastUri = selectedUri
-                prefs.edit()
-                    .putString("last_image_uri", selectedUri.toString())
-                    .putString("last_rotation_status", "Previous wallpaper restored")
-                    .apply()
+                bitmap = image
+                lastUri = uri
+                prefs.edit().putString("last_image_uri", uri.toString()).putString("last_rotation_status", loaded.status ?: "Wallpaper image loaded").apply()
                 drawFrame()
                 return
             }
-
             handler.removeCallbacks(fadeTask)
-            previousBitmap?.recycle()
+            previousBitmap?.takeUnless { it.isRecycled }?.recycle()
             previousBitmap = bitmap
-            bitmap = newBitmap
+            bitmap = image
             transitionStartedAt = SystemClock.uptimeMillis()
-            lastUri = selectedUri
-
-            prefs.edit()
-                .putString("last_image_uri", selectedUri.toString())
+            lastUri = uri
+            prefs.edit().putString("last_image_uri", uri.toString())
                 .putLong("last_rotation_time", System.currentTimeMillis())
                 .putInt("total_rotation_count", prefs.getInt("total_rotation_count", 0) + 1)
-                .putInt("unreadable_image_count", prefs.getInt("unreadable_image_count", 0) + failedAttempts)
-                .putString(
-                    "last_rotation_status",
-                    if (failedAttempts > 0) "Wallpaper changed; skipped $failedAttempts unreadable image(s)"
-                    else "Live wallpaper image changed successfully"
-                )
-                .apply()
+                .putInt("unreadable_image_count", prefs.getInt("unreadable_image_count", 0) + loaded.failures)
+                .putString("last_rotation_status", if (loaded.failures > 0) "Wallpaper changed; skipped ${loaded.failures} unreadable image(s)" else "Live wallpaper image changed successfully").apply()
             drawFrame()
             if (previousBitmap != null) handler.post(fadeTask)
         }
@@ -494,8 +409,7 @@ class ShuffleLiveWallpaperService : WallpaperService() {
          * especially while two images overlap during the crossfade.
          */
 
-        private fun decodeForWallpaper(uri: Uri): Bitmap? {
-            val mode = preferences().getString("display_mode", "crop") ?: "crop"
+        private fun decodeForWallpaper(uri: Uri, targetWidth: Int, targetHeight: Int, mode: String): Bitmap? {
             val maxPixels = 2_500_000L
             val maxDimension = 2048
             val decoded = if (android.os.Build.VERSION.SDK_INT >= 28) {
@@ -503,8 +417,8 @@ class ShuffleLiveWallpaperService : WallpaperService() {
                 ImageDecoder.decodeBitmap(source) { decoder, info, _ ->
                     decoder.allocator = ImageDecoder.ALLOCATOR_SOFTWARE
                     decoder.isMutableRequired = false
-                    val sw = surfaceWidth.coerceAtLeast(1)
-                    val sh = surfaceHeight.coerceAtLeast(1)
+                    val sw = targetWidth.coerceAtLeast(1)
+                    val sh = targetHeight.coerceAtLeast(1)
                     val sx = sw / info.size.width.toFloat()
                     val sy = sh / info.size.height.toFloat()
                     val renderScale = when (mode) { "fit" -> minOf(sx, sy); "stretch" -> 1f; else -> maxOf(sx, sy) }.coerceAtLeast(0.0001f)
@@ -529,10 +443,9 @@ class ShuffleLiveWallpaperService : WallpaperService() {
             } ?: return null
             if (isFullyTransparent(decoded)) {
                 decoded.recycle()
-                setStatus("Skipped an image that is completely transparent; keeping the previous wallpaper")
+                Unit
                 return null
             }
-            preferences().edit().putString("last_image_quality", "${decoded.width}×${decoded.height} image loaded").apply()
             return decoded
         }
         /**
