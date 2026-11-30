@@ -44,15 +44,16 @@ object WallpaperImageProcessor {
         // Decode with ImageDecoder on modern Android. It handles additional
         // platform-supported formats and applies image orientation metadata.
         // Older supported devices retain the BitmapFactory fallback.
-        val source = if (Build.VERSION.SDK_INT >= 28) {
+        val source = try {
+            if (Build.VERSION.SDK_INT >= 28) {
             val imageSource = ImageDecoder.createSource(context.contentResolver, uri)
             ImageDecoder.decodeBitmap(imageSource) { decoder, info, _ ->
                 decoder.allocator = ImageDecoder.ALLOCATOR_SOFTWARE
                 decoder.isMutableRequired = false
                 val width = info.size.width.coerceAtLeast(1)
                 val height = info.size.height.coerceAtLeast(1)
-                val pixelScale = sqrt(12_000_000.0 / (width.toDouble() * height.toDouble())).coerceAtMost(1.0)
-                val dimensionScale = (4096.0 / max(width, height)).coerceAtMost(1.0)
+                val pixelScale = sqrt(4_000_000.0 / (width.toDouble() * height.toDouble())).coerceAtMost(1.0)
+                val dimensionScale = (2560.0 / max(width, height)).coerceAtMost(1.0)
                 val scale = min(pixelScale, dimensionScale)
                 decoder.setTargetSize(
                     (width * scale).toInt().coerceAtLeast(1),
@@ -69,7 +70,7 @@ object WallpaperImageProcessor {
             }
             var sampleSize = 1
             val sourcePixels = bounds.outWidth.toLong() * bounds.outHeight
-            while (sourcePixels / ((sampleSize * 2L) * (sampleSize * 2L)) > 12_000_000L) {
+            while (sourcePixels / ((sampleSize * 2L) * (sampleSize * 2L)) > 4_000_000L) {
                 sampleSize *= 2
             }
             val options = BitmapFactory.Options().apply {
@@ -79,7 +80,10 @@ object WallpaperImageProcessor {
             context.contentResolver.openInputStream(uri)?.use {
                 BitmapFactory.decodeStream(it, null, options)
             } ?: throw IllegalStateException("Image decoding failed. Try selecting another picture.")
-        } ?: throw IllegalStateException("Image decoding failed. Try selecting another picture.")
+            } ?: throw IllegalStateException("Image decoding failed. Try selecting another picture.")
+        } catch (error: OutOfMemoryError) {
+            throw IOException("Not enough memory to decode this picture. Try again after closing other apps or choose a smaller image.", error)
+        }
 
         if (source.width <= 0 || source.height <= 0) {
             source.recycle()
@@ -91,8 +95,8 @@ object WallpaperImageProcessor {
             val scaleLimit = min(
                 1f,
                 min(
-                    4096f / max(targetWidth, targetHeight),
-                    sqrt(8_000_000f / (targetWidth.toFloat() * targetHeight))
+                    2560f / max(targetWidth, targetHeight),
+                    sqrt(4_000_000f / (targetWidth.toFloat() * targetHeight))
                 )
             )
             val outputWidth = (targetWidth * scaleLimit).toInt().coerceAtLeast(1)
