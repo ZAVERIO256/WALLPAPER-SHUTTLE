@@ -135,6 +135,8 @@ class WallpaperRotationWorker(
             AppStorage.addHistory(applicationContext, chosenImage)
 
             "Wallpaper changed successfully."
+        } catch (e: OutOfMemoryError) {
+            "Wallpaper change skipped because the phone is low on memory. Previous wallpaper was kept."
         } catch (e: Exception) {
             "Rotation issue: ${e.message ?: "Unknown error"}"
         }
